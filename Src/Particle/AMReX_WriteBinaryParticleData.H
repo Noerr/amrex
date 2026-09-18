@@ -6,6 +6,9 @@
 #include <AMReX_ParticleUtil.H>
 #include <AMReX_GpuDevice.H>
 #include <AMReX_VisMF.H>
+#include <AMReX_AsyncOut.H>
+
+#include <string>
 
 namespace amrex {
 
@@ -1162,6 +1165,34 @@ void WriteBinaryParticleDataAsync (PC const& pc,
                 }
 
                 ofs.flush();  // Some systems require this flush() (probably due to a bug)
+            }
+
+            // Validate the particle DATA stream before it leaves scope.
+            //
+            // std::ofstream does not throw by default, so writeIntData /
+            // writeDoubleData / flush() all fail silently: a full disk, an
+            // exceeded quota or a transient OST error produces a short file
+            // while execution continues normally. That is worse than a plain
+            // truncated file, because the Header's per-grid particle counts are
+            // computed from the in-memory container rather than measured from
+            // what landed on disk, so the Header still claims the full count.
+            // Header and data disagree and nothing notices until a later
+            // restart trusts the Header and reads past EOF -- in a different
+            // job, as an abort deep in the read path.
+            //
+            // close() explicitly rather than relying on RAII: buffered data can
+            // fail at close time, and a failed close in a destructor is
+            // discarded. Check good() after the close so both cases are caught.
+            //
+            // The failure is recorded rather than aborted on, because this runs
+            // on the AsyncOut background thread; see AsyncOut::RecordWriteFailure.
+            ofs.close();
+            if ( ! ofs.good())
+            {
+                AsyncOut::RecordWriteFailure(
+                    "failed writing particle data file " + file_name
+                    + " (level " + std::to_string(lev)
+                    + "); the checkpoint or plotfile containing it is incomplete");
             }
         }
         AsyncOut::Notify();  // Notify others I am done

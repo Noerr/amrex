@@ -3,6 +3,7 @@
 #include <AMReX_Config.H>
 
 #include <functional>
+#include <string>
 
 /**
  * \file AMReX_AsyncOut.H
@@ -64,6 +65,34 @@ void Submit (std::function<void()> const& a_f);
  * \ingroup amrex_io
  */
 void Finish ();
+
+/**
+ * \brief Record that an asynchronous write failed.
+ *
+ * Intended to be called from inside a submitted job, i.e. on the background
+ * writer thread, where aborting directly is unsafe: amrex::Abort() from a
+ * non-main thread may not produce a usable backtrace or a clean MPI_Abort.
+ * The failure is logged immediately (from every rank that sees one, since the
+ * failing rank need not be the I/O process) and retained so that the main
+ * thread can abort at the next CheckWriteFailures() call.
+ *
+ * \param what Description of the failure, including the file involved.
+ * \ingroup amrex_io
+ */
+void RecordWriteFailure (std::string const& what);
+
+/**
+ * \brief Abort if any asynchronous write has been reported as failed.
+ *
+ * Must be called on the main thread. Cheap when nothing has failed (one
+ * relaxed atomic load), so it is safe to call on ordinary code paths. AMReX
+ * calls it when submitting a new job and again after the final drain in
+ * Finalize(); the latter guarantees that a failure cannot let the process
+ * exit with status 0.
+ *
+ * \ingroup amrex_io
+ */
+void CheckWriteFailures ();
 
 /**
  * \brief Called inside a submitted user job function to wait for this rank's
