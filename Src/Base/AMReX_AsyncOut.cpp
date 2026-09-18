@@ -6,6 +6,9 @@
 
 #include <atomic>
 #include <ctime>
+#include <mutex>
+#include <string>
+#include <vector>
 #include <AMReX_Vector.H>
 #include <AMReX_ParmParse.H>
 #include <AMReX_Utility.H>
@@ -100,6 +103,12 @@ void Finalize ()
                        << " drained in " << amrex::second() - t_start << " s\n";
     }
 
+    // Final gate. Everything queued has now been written, so any failure has
+    // been recorded by this point. Aborting here is what keeps a run whose
+    // output failed from exiting 0 and letting a job chain advance onto an
+    // unrestartable checkpoint.
+    CheckWriteFailures();
+
 #ifdef AMREX_USE_MPI
     if (s_comm != MPI_COMM_NULL) { MPI_Comm_free(&s_comm); }
     s_comm = MPI_COMM_NULL;
@@ -132,6 +141,20 @@ WriteInfo GetWriteInfo (int rank)
 }
 
 namespace {
+
+// Failure registry for asynchronous writes.
+//
+// A write that fails inside a submitted job cannot abort there: the job runs
+// on the BackgroundThread, and amrex::Abort() off the main thread may not give
+// a usable backtrace or a clean MPI_Abort. So the failure is recorded here and
+// the main thread aborts at the next CheckWriteFailures().
+//
+// The flag is the fast path -- CheckWriteFailures() reads it on ordinary code
+// paths and must stay cheap. The messages are behind a mutex because they are
+// only touched when something has already gone wrong.
+std::atomic<bool> s_write_failed{false};
+std::mutex s_fail_mutex;
+std::vector<std::string> s_fail_msgs;
 
 std::atomic<int> s_job_seq{0};
 
@@ -191,11 +214,15 @@ std::function<void()> with_completion_log (std::function<void()> f)
 
 void Submit (std::function<void()>&& a_f)
 {
+    // Surface any earlier failure before queueing more work, so a run does not
+    // keep producing output after its output has started failing.
+    CheckWriteFailures();
     s_thread->Submit(with_completion_log(std::move(a_f)));
 }
 
 void Submit (std::function<void()> const& a_f)
 {
+    CheckWriteFailures();
     s_thread->Submit(with_completion_log(a_f));
 }
 
@@ -204,6 +231,38 @@ void Finish ()
     if (s_thread) {
         s_thread->Finish();
     }
+}
+
+void RecordWriteFailure (std::string const& what)
+{
+    {
+        std::scoped_lock<std::mutex> lck(s_fail_mutex);
+        s_fail_msgs.push_back(what);
+    }
+    s_write_failed.store(true, std::memory_order_release);
+
+    // Log at the moment of failure as well as at the abort. AllPrint, not
+    // Print: the rank whose write failed is generally not the I/O process, and
+    // knowing which rank and which file failed is the whole point. This also
+    // survives a job that is killed before reaching the abort.
+    amrex::AllPrint() << "AsyncOut: WRITE FAILURE on rank "
+                      << ParallelDescriptor::MyProc() << ": " << what << "\n";
+}
+
+void CheckWriteFailures ()
+{
+    if (! s_write_failed.load(std::memory_order_acquire)) { return; }
+
+    std::string msg("AsyncOut: asynchronous output failed to write. The output "
+                    "it was producing is incomplete and must not be trusted -- "
+                    "a checkpoint written by this run is very likely short and "
+                    "not restartable, even though its headers and file count "
+                    "look correct. Failures reported:");
+    {
+        std::scoped_lock<std::mutex> lck(s_fail_mutex);
+        for (auto const& m : s_fail_msgs) { msg += "\n    " + m; }
+    }
+    amrex::Abort(msg);
 }
 
 void Wait ()
