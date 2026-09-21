@@ -8,7 +8,14 @@
 #include <AMReX_VisMF.H>
 #include <AMReX_AsyncOut.H>
 
+#include <cerrno>
+#include <cstring>
 #include <string>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace amrex {
 
@@ -1103,6 +1110,30 @@ void WriteBinaryParticleDataAsync (PC const& pc,
             ofs.open(file_name.c_str(), (info.ispot == 0) ? (std::ios::binary | std::ios::trunc)
                      : (std::ios::binary | std::ios::app));
 
+#if !defined(_WIN32)
+            // A second descriptor on the same file, opened now -- before any
+            // data is written -- and used only to fsync() after the writes.
+            //
+            // It has to be opened here rather than after the close. Write-back
+            // errors are reported to the descriptors that were open on the file
+            // *when the error was recorded* (fsync(2), EIO, Linux 4.13+), and
+            // write-back can fire at any point once write(2) has returned, so a
+            // descriptor opened later may legitimately report success for a
+            // write that already failed.
+            //
+            // std::ofstream exposes no portable way to reach its own
+            // descriptor, hence the separate open. fsync() acts on the file
+            // rather than on the descriptor that dirtied it, so this one
+            // flushes everything the stream wrote.
+            int sync_fd = -1;
+            int sync_open_errno = 0;
+            if (AsyncOut::FsyncOnWrite()) {
+                sync_fd = ::open(file_name.c_str(), O_WRONLY | O_CLOEXEC);
+                // Captured here: errno is clobbered by the writes below.
+                if (sync_fd < 0) { sync_open_errno = errno; }
+            }
+#endif
+
             for (int k = 0; k < bas[lev].size(); ++k)
             {
                 int rank = dms[lev][k];
@@ -1198,6 +1229,53 @@ void WriteBinaryParticleDataAsync (PC const& pc,
                     + " (level " + std::to_string(lev)
                     + "); the checkpoint or plotfile containing it is incomplete");
             }
+
+#if !defined(_WIN32)
+            // Now force write-back and find out whether it succeeded.
+            //
+            // The close() check above only sees failures the C++ stream itself
+            // observed, which on a delayed-allocation filesystem is almost
+            // none of the interesting ones: space is not allocated at write(2)
+            // time, so a quota or ENOSPC condition is not detected until the
+            // kernel flushes dirty pages, long after write(2) and close(2) have
+            // both returned success. fsync(2) documents exactly this case --
+            // EDQUOT, "some previous write failed due to insufficient storage
+            // space" -- and is the point at which the error is still visible.
+            //
+            // This is how a truncated checkpoint previously reached disk while
+            // the job exited 0.
+            if (sync_fd >= 0) {
+                if (::fsync(sync_fd) != 0) {
+                    const int err = errno;
+                    AsyncOut::RecordWriteFailure(
+                        "fsync failed for particle data file " + file_name
+                        + " (level " + std::to_string(lev) + "): "
+                        + std::strerror(err)
+                        + " -- the data was accepted by write() but could not be"
+                          " committed to storage, so this file is short and the"
+                          " checkpoint or plotfile containing it is not usable");
+                }
+                // close() can report a deferred error of its own; see close(2),
+                // which notes that failing to check it loses data silently,
+                // "especially ... with disk quota".
+                if (::close(sync_fd) != 0) {
+                    const int err = errno;
+                    AsyncOut::RecordWriteFailure(
+                        "close failed for particle data file " + file_name
+                        + " (level " + std::to_string(lev) + "): "
+                        + std::strerror(err));
+                }
+                sync_fd = -1;
+            } else if (AsyncOut::FsyncOnWrite()) {
+                // Could not obtain a descriptor to sync with, so this file's
+                // durability is unverified. Say so rather than implying it was
+                // checked.
+                AsyncOut::RecordWriteFailure(
+                    "could not open " + file_name + " to fsync it ("
+                    + std::strerror(sync_open_errno)
+                    + "); the data written to it is unverified");
+            }
+#endif
         }
         AsyncOut::Notify();  // Notify others I am done
     });
