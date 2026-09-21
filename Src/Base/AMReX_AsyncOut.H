@@ -67,6 +67,23 @@ void Submit (std::function<void()> const& a_f);
 void Finish ();
 
 /**
+ * \brief Whether asynchronous writes should fsync() before reporting success.
+ *
+ * Controlled by ``amrex.async_out_fsync`` (default true). Writing without it
+ * cannot detect a failure that is only enforced at write-back -- a quota or
+ * ENOSPC condition on a delayed-allocation filesystem -- because write(2) and
+ * close(2) have both already returned success by then. See fsync(2) EDQUOT.
+ *
+ * The cost is real: fsync blocks until the data is durable, where write-back
+ * is otherwise lazy and overlapped. It runs on the writer thread, so stepping
+ * is unaffected, but the drain at exit lengthens and ranks sharing a file
+ * serialise behind each other.
+ *
+ * \ingroup amrex_io
+ */
+bool FsyncOnWrite ();
+
+/**
  * \brief Record that an asynchronous write failed.
  *
  * Intended to be called from inside a submitted job, i.e. on the background

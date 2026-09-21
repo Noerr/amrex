@@ -19,6 +19,7 @@ namespace amrex::AsyncOut {
 namespace {
 
 bool s_asyncout = false;
+bool s_fsync = true;
 int s_noutfiles = 64;
 MPI_Comm s_comm = MPI_COMM_NULL;
 
@@ -35,6 +36,8 @@ void Initialize ()
     ParmParse pp("amrex");
     pp.queryAdd("async_out", s_asyncout);
     pp.queryAdd("async_out_nfiles", s_noutfiles);
+    // Default on: a silently truncated checkpoint is worse than a slow one.
+    pp.queryAdd("async_out_fsync", s_fsync);
 
     int nprocs = ParallelDescriptor::NProcs();
     s_noutfiles = std::min(s_noutfiles, nprocs);
@@ -116,6 +119,8 @@ void Finalize ()
 }
 
 bool UseAsyncOut () { return s_asyncout; }
+
+bool FsyncOnWrite () { return s_fsync; }
 
 WriteInfo GetWriteInfo (int rank)
 {
